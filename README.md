@@ -45,10 +45,16 @@ or build it yourself (see below). Right-click the text to:
 - set the update interval (0.5 / 1 / 2 / 5 s)
 - choose the **Layout** (see above; Stacked is the default)
 - choose the **Position**: **Left, after Widgets** (default) or **Right, before tray icons**
-- turn on **Start with Windows** (HKCU Run key)
-- open Task Manager, or exit
+- open Task Manager
+
+There's no Exit: like the battery indicator, it's part of the taskbar.
 
 Double-click the text to open Task Manager. Settings are saved in `%APPDATA%\TrayStats\config.ini`.
+
+TrayStats always starts when you sign in: every time it runs, it registers a `TrayStats` task in Task Scheduler
+with a sign-in trigger. It uses a task rather than the registry `Run` key because Windows holds `Run`-key programs
+back after sign-in and starts them one by one. On a test laptop that put TrayStats 53 s behind the taskbar,
+while the task starts it right away. To stop it starting, uninstall (below).
 
 ## How it sits on the taskbar
 
@@ -73,16 +79,17 @@ checked every 5 s and whenever settings change. Everything else uses `windows-sy
 - It only appears on the primary monitor's taskbar, and only when the taskbar is horizontal.
 - It can cover taskbar buttons if they are left-aligned or reach that far.
 
-## Install (start with Windows)
+## Install
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This copies `dist\traystats.exe` to `%LOCALAPPDATA%\Programs\TrayStats\`, adds a `TrayStats` entry under
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and starts it. Run it again after a rebuild to update.
-`install.ps1 -Uninstall` removes both. You can also turn startup off and on with **Start with Windows** in the
-right-click menu, or in Settings → Apps → Startup.
+This copies `dist\traystats.exe` to `%LOCALAPPDATA%\Programs\TrayStats\`, registers the sign-in task, and starts
+it. Run it again after a rebuild to update.
+
+To uninstall, run `install.ps1 -Uninstall`. It stops TrayStats, removes the exe and the task, and keeps your
+settings. (If you only delete the exe, the task is left behind and fails silently at sign-in.)
 
 ## Build
 

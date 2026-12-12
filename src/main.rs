@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use config::{autostart_enabled, set_autostart, taskbar_is_light, Config, Layout, Position, INTERVALS};
+use config::{ensure_autostart, taskbar_is_light, Config, Layout, Position, INTERVALS};
 use widgets::Widgets;
 use metrics::*;
 
@@ -371,9 +371,7 @@ const CMD_METRIC: u32 = 100;
 const CMD_INTERVAL: u32 = 300;
 const CMD_POSITION: u32 = 350;
 const CMD_LAYOUT: u32 = 360;
-const CMD_AUTOSTART: u32 = 400;
 const CMD_TASKMGR: u32 = 401;
-const CMD_EXIT: u32 = 402;
 
 /// The hidden host window, for the foreground hook to post to.
 static HOST: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
@@ -404,6 +402,7 @@ struct App {
     /// cross-process query) and whenever settings change.
     widget_edges: Option<(i32, i32)>,
     widgets_checked: Option<std::time::Instant>,
+    started: std::time::Instant,
 }
 
 thread_local! {
@@ -493,7 +492,13 @@ impl App {
             return;
         }
         if self.cfg.position == Position::Left
-            && self.widgets_checked.map_or(true, |t| t.elapsed().as_secs() >= 5)
+            && self.widgets_checked.map_or(true, |t| {
+                // Every 5 s; but every tick while the button hasn't shown up
+                // yet in the first minute (the taskbar is still loading after
+                // sign-in), so the strip moves into place right away.
+                t.elapsed().as_secs() >= 5
+                    || (self.widget_edges.is_none() && self.started.elapsed().as_secs() < 60)
+            })
         {
             self.widget_edges = self.widgets.as_ref().and_then(|w| w.edges(spot.taskbar));
             self.widgets_checked = Some(std::time::Instant::now());
@@ -593,7 +598,6 @@ impl App {
             let t = wide("Update every");
             AppendMenuW(menu, MF_POPUP, interval as usize, t.as_ptr());
 
-            let f = MF_STRING | if autostart_enabled() { MF_CHECKED } else { 0 };
             let position = CreatePopupMenu();
             for (j, (p, name)) in
                 [(Position::Left, "Left, after Widgets"), (Position::Right, "Right, before tray icons")].iter().enumerate()
@@ -619,10 +623,9 @@ impl App {
             let t = wide("Layout");
             AppendMenuW(menu, MF_POPUP, layout as usize, t.as_ptr());
 
-            add(menu, f, CMD_AUTOSTART, "Start with Windows");
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            // No Exit: like the battery indicator, it's part of the taskbar.
             add(menu, MF_STRING, CMD_TASKMGR, "Open Task Manager");
-            add(menu, MF_STRING, CMD_EXIT, "Exit");
             menu
         }
     }
@@ -647,7 +650,6 @@ impl App {
             c if (CMD_LAYOUT..CMD_LAYOUT + 3).contains(&c) => {
                 self.cfg.layout = [Layout::Stacked, Layout::OneLine, Layout::Icons][(c - CMD_LAYOUT) as usize];
             }
-            CMD_AUTOSTART => set_autostart(!autostart_enabled()),
             _ => return,
         }
         self.cfg.save();
@@ -677,12 +679,9 @@ unsafe fn show_menu(hwnd: HWND) {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
-    // Exit and Task Manager run outside the borrow: both can re-enter wndproc.
+    // Task Manager runs outside the borrow: it can re-enter wndproc.
     match cmd as u32 {
         0 => {}
-        CMD_EXIT => {
-            DestroyWindow(hwnd);
-        }
         CMD_TASKMGR => open_taskmgr(),
         c => {
             with_app(|a| a.command(c));
@@ -925,10 +924,14 @@ fn main() {
             widgets: Widgets::new(),
             widget_edges: None,
             widgets_checked: None,
+            started: std::time::Instant::now(),
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| a.tick());
         SetTimer(hwnd, TIMER_ID, interval, None);
+        // After the first draw, so it never delays the strip: always start
+        // at sign-in.
+        ensure_autostart();
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

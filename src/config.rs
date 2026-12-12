@@ -120,18 +120,18 @@ impl Config {
     }
 }
 
+// Starting with Windows (always on)
+//
+// A scheduled task with a sign-in trigger, not the registry Run key: Windows
+// holds Run-key programs back after sign-in and starts them one by one (on a
+// test laptop TrayStats came up 53 s after the taskbar). A sign-in task starts
+// right away. The Run key is only a fallback if the task can't be created.
+
 const RUN_KEY: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: *const u16 = w!("TrayStats");
+const TASK_NAME: &str = "TrayStats";
 
-pub fn autostart_enabled() -> bool {
-    unsafe {
-        let mut size = 0u32;
-        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE, RRF_RT_REG_SZ, null_mut(), null_mut(), &mut size)
-            == ERROR_SUCCESS
-    }
-}
-
-pub fn set_autostart(on: bool) {
+fn set_run_key(on: bool) {
     unsafe {
         if on {
             let Ok(exe) = std::env::current_exe() else { return };
@@ -148,6 +148,74 @@ pub fn set_autostart(on: bool) {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
         }
     }
+}
+
+/// Runs schtasks.exe without flashing a console window; true if it succeeded.
+fn schtasks(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let exe = std::env::var("SystemRoot")
+        .map(|r| format!("{r}\\System32\\schtasks.exe"))
+        .unwrap_or_else(|_| "schtasks.exe".into());
+    std::process::Command::new(exe)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// Creates (or replaces) the sign-in task for the current user. It runs at
+/// normal priority, also on battery, with no time limit.
+fn create_task() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let user = match (std::env::var("USERDOMAIN"), std::env::var("USERNAME")) {
+        (Ok(d), Ok(u)) => format!("{d}\\{u}"),
+        (_, Ok(u)) => u,
+        _ => return false,
+    };
+    let (user, exe) = (xml_escape(&user), xml_escape(&exe.display().to_string()));
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts TrayStats when you sign in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>"{exe}"</Command></Exec></Actions>
+</Task>
+"#
+    );
+    // schtasks wants the file in the encoding the XML declares: UTF-16 LE.
+    let mut bytes = vec![0xFF, 0xFE];
+    bytes.extend(xml.encode_utf16().flat_map(|c| c.to_le_bytes()));
+    let path = std::env::temp_dir().join("traystats-task.xml");
+    if std::fs::write(&path, bytes).is_err() {
+        return false;
+    }
+    let ok = schtasks(&["/Create", "/TN", TASK_NAME, "/XML", &path.display().to_string(), "/F"]);
+    let _ = std::fs::remove_file(&path);
+    ok
+}
+
+/// Makes sure TrayStats starts when you sign in. Run on every start: it
+/// (re)creates the sign-in task, so the task always points at this exe even
+/// if it was moved, and removes the older Run-key entry. If the task can't be
+/// created, the Run key is used instead so it still starts.
+pub fn ensure_autostart() {
+    set_run_key(!create_task());
 }
 
 /// Whether the taskbar uses the light theme (dark text) rather than dark.
