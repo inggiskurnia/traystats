@@ -30,7 +30,6 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use config::{ensure_autostart, taskbar_is_light, Config, Layout, Position, INTERVALS};
-use widgets::Widgets;
 use metrics::*;
 
 pub fn wide(s: &str) -> Vec<u16> {
@@ -385,6 +384,11 @@ static HOST: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
 ///   always-on-top window, and a separate window would end up under it.
 ///   A child is destroyed with its parent, so it's recreated whenever the
 ///   taskbar is a new window (Explorer restarted).
+///
+/// Because Explorer's taskbar thread sometimes waits for our strip, this
+/// thread must never block on anything slow: the UI Automation lookup of the
+/// Widgets button and registering the startup task run on background
+/// threads. (Doing them here hung Explorer at sign-in.)
 struct App {
     hwnd: HWND,
     strip: HWND,
@@ -397,12 +401,8 @@ struct App {
     shown: bool,
     taskbar_created: u32,
     hook: HWINEVENTHOOK,
-    widgets: Option<Widgets>,
-    /// Widgets button edges, looked up every few seconds (it is a slow
-    /// cross-process query) and whenever settings change.
-    widget_edges: Option<(i32, i32)>,
-    widgets_checked: Option<std::time::Instant>,
-    started: std::time::Instant,
+    /// Wakes the Widgets worker for an immediate lookup.
+    widgets_wake: std::sync::mpsc::Sender<()>,
 }
 
 thread_local! {
@@ -461,8 +461,16 @@ impl App {
                 }
                 DestroyWindow(self.strip);
             }
+            // Attach only to a taskbar that's answering: while Explorer is
+            // still busy loading, try again next tick rather than wait.
+            let mut res = 0usize;
+            if SendMessageTimeoutW(taskbar, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 200, &mut res) == 0 {
+                return false;
+            }
+            // NOPARENTNOTIFY: creating it doesn't send the taskbar a message
+            // we'd have to wait on.
             self.strip = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
                 STRIP_CLASS,
                 w!("TrayStats"),
                 WS_CHILD | WS_CLIPSIBLINGS,
@@ -491,22 +499,12 @@ impl App {
         if !self.ensure_strip(spot.taskbar) {
             return;
         }
-        if self.cfg.position == Position::Left
-            && self.widgets_checked.map_or(true, |t| {
-                // Every 5 s; but every tick while the button hasn't shown up
-                // yet in the first minute (the taskbar is still loading after
-                // sign-in), so the strip moves into place right away.
-                t.elapsed().as_secs() >= 5
-                    || (self.widget_edges.is_none() && self.started.elapsed().as_secs() < 60)
-            })
-        {
-            self.widget_edges = self.widgets.as_ref().and_then(|w| w.edges(spot.taskbar));
-            self.widgets_checked = Some(std::time::Instant::now());
-        }
+        // Looked up by the background worker (see widgets.rs).
+        let widget_edges = widgets::edges();
         let items = self.items();
         let anchor = match self.cfg.position {
             Position::Right => (spot.tray_left, 0),
-            Position::Left => self.widget_edges.unwrap_or((spot.left, spot.left)),
+            Position::Left => widget_edges.unwrap_or((spot.left, spot.left)),
         };
         let key = format!(
             "{items:?}|{}|{}|{}|{:?}|{}|{}",
@@ -517,7 +515,7 @@ impl App {
                 let (w, pixels) = render(&items, spot.height, spot.dpi, self.light, self.cfg.layout);
                 let gap = px(8, spot.dpi);
                 let mid = (spot.left + spot.right) / 2;
-                let x = match (self.cfg.position, self.widget_edges) {
+                let x = match (self.cfg.position, widget_edges) {
                     (Position::Right, _) => spot.tray_left - w - px(2, spot.dpi),
                     // Widgets on the left (centred taskbar): just after it.
                     (Position::Left, Some((_, right))) if right < mid => right + gap,
@@ -645,7 +643,7 @@ impl App {
             }
             c if c == CMD_POSITION || c == CMD_POSITION + 1 => {
                 self.cfg.position = if c == CMD_POSITION { Position::Left } else { Position::Right };
-                self.widgets_checked = None;
+                let _ = self.widgets_wake.send(());
             }
             c if (CMD_LAYOUT..CMD_LAYOUT + 3).contains(&c) => {
                 self.cfg.layout = [Layout::Stacked, Layout::OneLine, Layout::Icons][(c - CMD_LAYOUT) as usize];
@@ -729,7 +727,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| {
                 a.light = taskbar_is_light();
                 a.drawn.clear();
-                a.widgets_checked = None;
+                let _ = a.widgets_wake.send(());
                 a.update();
             });
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -901,6 +899,8 @@ fn main() {
 
         let cfg = Config::load();
         let interval = cfg.interval_ms;
+        let (widgets_wake, wake_rx) = std::sync::mpsc::channel();
+        widgets::spawn_worker(hwnd as isize, WM_REFRESH, wake_rx);
         let hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -921,17 +921,18 @@ fn main() {
             shown: false,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             hook,
-            widgets: Widgets::new(),
-            widget_edges: None,
-            widgets_checked: None,
-            started: std::time::Instant::now(),
+            widgets_wake,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| a.tick());
         SetTimer(hwnd, TIMER_ID, interval, None);
-        // After the first draw, so it never delays the strip: always start
-        // at sign-in.
-        ensure_autostart();
+        // Always start at sign-in. On a background thread (it runs
+        // schtasks.exe), and a minute in, so it stays out of the way while
+        // Windows is still busy signing in.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            ensure_autostart();
+        });
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
