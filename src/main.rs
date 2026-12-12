@@ -230,7 +230,20 @@ unsafe fn render(items: &[Item], height: i32, dpi: u32, light: bool, layout: Lay
         }
     };
     let width = (x - gap + pad).max(1);
+    (width, paint(dc, fonts, old_font, &runs, width, height, light))
+}
 
+/// Draws `runs` onto a `width` x `height` canvas and returns premultiplied
+/// pixels in the taskbar's text colour. Frees `dc` and `fonts`.
+unsafe fn paint(
+    dc: HDC,
+    fonts: Vec<HFONT>,
+    old_font: HGDIOBJ,
+    runs: &[Run],
+    width: i32,
+    height: i32,
+    light: bool,
+) -> Vec<u32> {
     let mut bmi: BITMAPINFO = zeroed();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = width;
@@ -247,7 +260,7 @@ unsafe fn render(items: &[Item], height: i32, dpi: u32, light: bool, layout: Lay
 
     // White on black: each channel's brightness is the text's coverage.
     SetBkMode(dc, TRANSPARENT as _);
-    for run in &runs {
+    for run in runs {
         SelectObject(dc, fonts[run.font]);
         SetTextColor(dc, run.gray * 0x0001_0101);
         let mut rc = run.rect;
@@ -274,7 +287,46 @@ unsafe fn render(items: &[Item], height: i32, dpi: u32, light: bool, layout: Lay
         DeleteObject(font);
     }
     DeleteDC(dc);
-    (width, out)
+    out
+}
+
+/// Renders the strip for a taskbar on the left or right of the screen: the
+/// metrics in a column `width` wide, each its icon with the value centred
+/// underneath (like the battery there: icon above "100%"). A rate such as
+/// "1.2 MB/s" is too wide, so it goes on two lines, "1.2" over "MB/s".
+/// Returns the height and the pixels. The layout setting doesn't apply here.
+unsafe fn render_column(items: &[Item], width: i32, dpi: u32, light: bool) -> (i32, Vec<u32>) {
+    let dc = CreateCompatibleDC(null_mut());
+    let mut fonts = vec![make_font(TEXT_FACE, FONT_PX, FW_NORMAL, dpi)];
+    let sizes = icon_sizes(items);
+    for &size in &sizes {
+        fonts.push(make_icon_font(dc, size, dpi));
+    }
+    let old_font = SelectObject(dc, fonts[0]);
+    let pad = px(6, dpi);
+    let icon_line = px(20, dpi);
+    let text_line = px(15, dpi);
+    let gap = px(10, dpi);
+    let mut y = pad;
+    let mut runs: Vec<Run> = Vec::new();
+    for Item { value, glyph, icon_px, .. } in items {
+        let font = 1 + sizes.iter().position(|s| s == icon_px).unwrap_or(0);
+        let icon_box = RECT { left: 0, top: y, right: width, bottom: y + icon_line };
+        runs.push(Run { rect: icon_box, text: vec![*glyph], font, align: DT_CENTER, gray: 0xFF });
+        y += icon_line;
+        let lines: Vec<&str> = match value.rsplit_once(' ') {
+            Some((number, unit)) => vec![number, unit],
+            None => vec![value.as_str()],
+        };
+        for line in lines {
+            let line_box = RECT { left: 0, top: y, right: width, bottom: y + text_line };
+            runs.push(Run { rect: line_box, text: utf16(line), font: 0, align: DT_CENTER, gray: 0xFF });
+            y += text_line;
+        }
+        y += gap;
+    }
+    let height = (y - gap + pad).max(1);
+    (height, paint(dc, fonts, old_font, &runs, width, height, light))
 }
 
 /// Puts premultiplied pixels on the layered window (which stays where it is).
@@ -311,13 +363,16 @@ unsafe fn present(hwnd: HWND, w: i32, h: i32, pixels: &[u32]) {
 
 struct Spot {
     taskbar: HWND,
-    /// Left and right edges of the taskbar.
+    /// The taskbar's edges.
     left: i32,
     right: i32,
-    /// Left edge of the notification area (the `^` button).
-    tray_left: i32,
     top: i32,
-    height: i32,
+    bottom: i32,
+    /// On the left or right of the screen instead of the bottom or top.
+    vertical: bool,
+    /// Where the notification area (the `^` button) starts: its left edge,
+    /// or on a vertical taskbar its top edge.
+    tray_start: i32,
     dpi: u32,
 }
 
@@ -328,7 +383,7 @@ fn rect_of(hwnd: HWND) -> RECT {
 }
 
 /// Where the strip goes on the primary taskbar, or None when there is no
-/// (horizontal) taskbar.
+/// taskbar.
 ///
 /// Full screen, auto-hide and the like need no checks here: the strip is a
 /// child of the taskbar, so it disappears and comes back together with it,
@@ -340,22 +395,22 @@ unsafe fn find_spot() -> Option<Spot> {
         return None;
     }
     let tb = rect_of(taskbar);
-    if tb.right - tb.left < tb.bottom - tb.top {
-        return None; // vertical taskbar: not supported
-    }
+    let vertical = tb.right - tb.left < tb.bottom - tb.top;
 
     let dpi = match GetDpiForWindow(taskbar) {
         0 => 96,
         d => d,
     };
     let tray = FindWindowExW(taskbar, null_mut(), w!("TrayNotifyWnd"), null());
-    let tray_left = if tray.is_null() {
-        tb.right - px(200, dpi)
-    } else {
-        let r = rect_of(tray);
-        if r.right > r.left { r.left } else { tb.right - px(200, dpi) }
+    let r = if tray.is_null() { zeroed() } else { rect_of(tray) };
+    let found = r.right > r.left && r.bottom > r.top;
+    let tray_start = match (vertical, found) {
+        (false, true) => r.left,
+        (false, false) => tb.right - px(200, dpi),
+        (true, true) => r.top,
+        (true, false) => tb.bottom - px(250, dpi),
     };
-    Some(Spot { taskbar, left: tb.left, right: tb.right, tray_left, top: tb.top, height: tb.bottom - tb.top, dpi })
+    Some(Spot { taskbar, left: tb.left, right: tb.right, top: tb.top, bottom: tb.bottom, vertical, tray_start, dpi })
 }
 
 // ---------------------------------------------------------------------------
@@ -501,34 +556,69 @@ impl App {
         }
         // Looked up by the background worker (see widgets.rs).
         let widget_edges = widgets::edges();
+        let apps = if spot.vertical { widgets::apps() } else { None };
         let items = self.items();
-        let anchor = match self.cfg.position {
-            Position::Right => (spot.tray_left, 0),
-            Position::Left => widget_edges.unwrap_or((spot.left, spot.left)),
-        };
         let key = format!(
-            "{items:?}|{}|{}|{}|{:?}|{}|{}",
-            spot.dpi, self.light, spot.height, anchor, spot.top, self.cfg.layout as u8
+            "{items:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+            spot.dpi,
+            self.light,
+            widget_edges,
+            apps,
+            spot.tray_start,
+            spot.left,
+            spot.top,
+            spot.right,
+            spot.bottom,
+            spot.vertical,
+            self.cfg.position as u8,
+            self.cfg.layout as u8
         );
         unsafe {
             if key != self.drawn || !self.shown {
-                let (w, pixels) = render(&items, spot.height, spot.dpi, self.light, self.cfg.layout);
                 let gap = px(8, spot.dpi);
-                let mid = (spot.left + spot.right) / 2;
-                let x = match (self.cfg.position, widget_edges) {
-                    (Position::Right, _) => spot.tray_left - w - px(2, spot.dpi),
-                    // Widgets on the left (centred taskbar): just after it.
-                    (Position::Left, Some((_, right))) if right < mid => right + gap,
-                    // Widgets moved right (left-aligned taskbar): just before it.
-                    (Position::Left, Some((left, _))) => left - w - gap,
-                    // Widgets turned off: the left end of the taskbar.
-                    (Position::Left, None) => spot.left + px(12, spot.dpi),
+                let (x, y, w, h, pixels) = if spot.vertical {
+                    // Taskbar on the left or right: a column, below Widgets
+                    // (at the top) or above the tray icons (at the bottom).
+                    let w = spot.right - spot.left;
+                    let (h, pixels) = render_column(&items, w, spot.dpi, self.light);
+                    let mid = (spot.top + spot.bottom) / 2;
+                    // The two free stretches: from Widgets (or the top) down
+                    // to the Start button, and from the last app down to the
+                    // tray. The apps are centred, so both change as apps open.
+                    let upper_start = match widget_edges {
+                        Some((_, _, _, bottom)) if bottom < mid => bottom + gap,
+                        _ => spot.top + px(12, spot.dpi),
+                    };
+                    let (apps_top, apps_bottom) = apps.map_or((mid, mid), |(_, t, _, b)| (t, b));
+                    let upper = (upper_start, upper_start + h <= apps_top - gap);
+                    let lower_y = spot.tray_start - h - px(4, spot.dpi);
+                    let lower = (lower_y, lower_y >= apps_bottom + gap);
+                    // The chosen stretch if the column fits there, else the
+                    // other one if it fits there, else the chosen one anyway.
+                    let (first, second) =
+                        if self.cfg.position == Position::Right { (lower, upper) } else { (upper, lower) };
+                    let y = if first.1 || !second.1 { first.0 } else { second.0 };
+                    (spot.left, y, w, h, pixels)
+                } else {
+                    let h = spot.bottom - spot.top;
+                    let (w, pixels) = render(&items, h, spot.dpi, self.light, self.cfg.layout);
+                    let mid = (spot.left + spot.right) / 2;
+                    let x = match (self.cfg.position, widget_edges) {
+                        (Position::Right, _) => spot.tray_start - w - px(2, spot.dpi),
+                        // Widgets on the left (centred taskbar): just after it.
+                        (Position::Left, Some((_, _, right, _))) if right < mid => right + gap,
+                        // Widgets moved right (left-aligned taskbar): just before it.
+                        (Position::Left, Some((left, _, _, _))) => left - w - gap,
+                        // Widgets turned off: the left end of the taskbar.
+                        (Position::Left, None) => spot.left + px(12, spot.dpi),
+                    };
+                    (x, spot.top, w, h, pixels)
                 };
                 // Child windows are placed in the taskbar's own coordinates.
-                let mut pt = POINT { x, y: spot.top };
+                let mut pt = POINT { x, y };
                 ScreenToClient(spot.taskbar, &mut pt);
-                SetWindowPos(self.strip, HWND_TOP, pt.x, pt.y, w, spot.height, SWP_NOACTIVATE);
-                present(self.strip, w, spot.height, &pixels);
+                SetWindowPos(self.strip, HWND_TOP, pt.x, pt.y, w, h, SWP_NOACTIVATE);
+                present(self.strip, w, h, &pixels);
                 self.drawn = key;
             }
             // Stay above the taskbar's own content (its XAML layer is a
@@ -596,10 +686,16 @@ impl App {
             let t = wide("Update every");
             AppendMenuW(menu, MF_POPUP, interval as usize, t.as_ptr());
 
+            // On a taskbar at the side of the screen, Left and Right become
+            // top and bottom, and only the column layout fits.
+            let vertical = find_spot().is_some_and(|s| s.vertical);
+            let names = if vertical {
+                [(Position::Left, "Top, below Widgets"), (Position::Right, "Bottom, above tray icons")]
+            } else {
+                [(Position::Left, "Left, after Widgets"), (Position::Right, "Right, before tray icons")]
+            };
             let position = CreatePopupMenu();
-            for (j, (p, name)) in
-                [(Position::Left, "Left, after Widgets"), (Position::Right, "Right, before tray icons")].iter().enumerate()
-            {
+            for (j, (p, name)) in names.iter().enumerate() {
                 let f = MF_STRING | if self.cfg.position == *p { MF_CHECKED } else { 0 };
                 add(position, f, CMD_POSITION + j as u32, name);
             }
@@ -618,8 +714,8 @@ impl App {
                 let f = MF_STRING | if self.cfg.layout == *l { MF_CHECKED } else { 0 };
                 add(layout, f, CMD_LAYOUT + j as u32, name);
             }
-            let t = wide("Layout");
-            AppendMenuW(menu, MF_POPUP, layout as usize, t.as_ptr());
+            let t = wide(if vertical { "Layout (bottom or top taskbar)" } else { "Layout" });
+            AppendMenuW(menu, MF_POPUP | if vertical { MF_GRAYED } else { 0 }, layout as usize, t.as_ptr());
 
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             // No Exit: like the battery indicator, it's part of the taskbar.

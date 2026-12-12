@@ -1,5 +1,7 @@
-//! Finds the taskbar's Widgets (weather) button. It is drawn by XAML inside
-//! the taskbar and has no window of its own, so we ask UI Automation.
+//! Finds the taskbar's Widgets (weather) button, and on a taskbar at the side
+//! of the screen also where the Start and app buttons are. They are drawn by
+//! XAML inside the taskbar and have no windows of their own, so we ask UI
+//! Automation.
 //!
 //! This runs on its own background thread, never on the thread that owns the
 //! strip. A UI Automation query is answered by Explorer's taskbar thread, and
@@ -17,20 +19,29 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement, TreeScope_Descendants,
-    UIA_AutomationIdPropertyId,
+    UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId,
 };
 use windows_sys::w;
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, PostMessageW};
 
-/// Latest Widgets button edges (left, right) in screen pixels, or None when
-/// widgets are off or not found yet. Written by the worker, read by the app.
-pub static EDGES: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// Latest Widgets button rectangle (left, top, right, bottom) in screen
+/// pixels, or None when widgets are off or not found yet. Written by the worker, read by the app.
+pub static EDGES: Mutex<Option<Edges>> = Mutex::new(None);
+
+/// left, top, right, bottom.
+pub type Edges = (i32, i32, i32, i32);
+
+/// On a vertical taskbar: the rectangle around the Start button and all app
+/// buttons, so the strip can stay clear of them. None on a horizontal one.
+pub static APPS: Mutex<Option<Edges>> = Mutex::new(None);
 
 struct Widgets {
     uia: IUIAutomation,
     is_widgets: IUIAutomationCondition,
+    /// The Start button or an app button.
+    is_app: IUIAutomationCondition,
 }
 
 impl Widgets {
@@ -40,7 +51,15 @@ impl Widgets {
             let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
             let id = VARIANT::from(BSTR::from("WidgetsButton"));
             let is_widgets = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &id).ok()?;
-            Some(Widgets { uia, is_widgets })
+            let start = VARIANT::from(BSTR::from("StartButton"));
+            let app = VARIANT::from(BSTR::from("Taskbar.TaskListButtonAutomationPeer"));
+            let is_app = uia
+                .CreateOrCondition(
+                    &uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &start).ok()?,
+                    &uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &app).ok()?,
+                )
+                .ok()?;
+            Some(Widgets { uia, is_widgets, is_app })
         }
     }
 
@@ -51,12 +70,29 @@ impl Widgets {
             root.FindFirst(TreeScope_Descendants, &self.is_widgets).ok()
         }
     }
+
+    /// The rectangle around the Start and app buttons, or None if none found.
+    fn apps(&self, taskbar: *mut c_void) -> Option<Edges> {
+        unsafe {
+            let root = self.uia.ElementFromHandle(HWND(taskbar)).ok()?;
+            let all = root.FindAll(TreeScope_Descendants, &self.is_app).ok()?;
+            let mut span: Option<Edges> = None;
+            for i in 0..all.Length().ok()? {
+                let Some((l, t, r, b)) = all.GetElement(i).ok().as_ref().and_then(edges_of) else { continue };
+                span = Some(match span {
+                    None => (l, t, r, b),
+                    Some((sl, st, sr, sb)) => (sl.min(l), st.min(t), sr.max(r), sb.max(b)),
+                });
+            }
+            span
+        }
+    }
 }
 
-/// The button's edges (quick: one property read). None if it's gone or empty.
-fn edges_of(button: &IUIAutomationElement) -> Option<(i32, i32)> {
+/// The button's rectangle (quick: one property read). None if it's gone or empty.
+fn edges_of(button: &IUIAutomationElement) -> Option<Edges> {
     let r = unsafe { button.CurrentBoundingRectangle() }.ok()?;
-    (r.right > r.left).then_some((r.left, r.right))
+    (r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
 }
 
 /// Starts the worker. It keeps the button it found and reads its edges every
@@ -76,6 +112,8 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
         let mut searched: Option<Instant> = None;
         let mut last = None;
         let mut was_hidden = false;
+        let mut apps_checked: Option<Instant> = None;
+        let mut last_apps: Option<Edges> = None;
         loop {
             let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
             // An auto-hiding taskbar that's hidden or sliding reports no
@@ -91,6 +129,18 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
                     }
                 }
                 tick(&widgets, taskbar, started, &mut button, &mut searched, &mut last, host, refresh_msg);
+                // Where the apps are, once a second, only on a vertical
+                // taskbar (there's room for the strip beside them otherwise).
+                let vertical = !taskbar.is_null() && is_vertical(taskbar);
+                if apps_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) || !vertical {
+                    let apps = if vertical { widgets.apps(taskbar) } else { None };
+                    apps_checked = Some(Instant::now());
+                    if apps != last_apps {
+                        last_apps = apps;
+                        *APPS.lock().unwrap_or_else(|e| e.into_inner()) = apps;
+                        unsafe { PostMessageW(host as _, refresh_msg, 0, 0) };
+                    }
+                }
             }
             match wake.recv_timeout(Duration::from_millis(250)) {
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -99,6 +149,12 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
             }
         }
     });
+}
+
+fn is_vertical(hwnd: *mut c_void) -> bool {
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetWindowRect(hwnd, &mut r) };
+    r.right - r.left < r.bottom - r.top
 }
 
 /// Whether the window lies entirely on its monitor (an auto-hidden taskbar
@@ -127,7 +183,7 @@ fn tick(
     started: Instant,
     button: &mut Option<IUIAutomationElement>,
     searched: &mut Option<Instant>,
-    last: &mut Option<(i32, i32)>,
+    last: &mut Option<Edges>,
     host: isize,
     refresh_msg: u32,
 ) {
@@ -152,7 +208,12 @@ fn tick(
     }
 }
 
-/// The latest known edges.
-pub fn edges() -> Option<(i32, i32)> {
+/// The latest known Widgets button rectangle.
+pub fn edges() -> Option<Edges> {
     *EDGES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The latest known Start-and-apps rectangle (vertical taskbar only).
+pub fn apps() -> Option<Edges> {
+    *APPS.lock().unwrap_or_else(|e| e.into_inner())
 }

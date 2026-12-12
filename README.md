@@ -25,6 +25,19 @@ Pick one from the right-click menu.
 
 The text follows the taskbar's colour: white on a dark taskbar, black on a light one. It has no background.
 
+### Taskbar on the left or right
+
+<img src="docs/layout-vertical.png" alt="Column on a side taskbar" align="right">
+
+On a taskbar at the side of the screen the metrics go in a column, each icon with its value underneath, like
+the battery there. A speed goes on two lines (`1.2` over `MB/s`) to fit the 48 px width. The layout setting
+doesn't apply here, and **Position** becomes **Top, below Widgets** or **Bottom, above tray icons**.
+
+The app buttons sit in the middle and grow both ways as apps open. If the column doesn't fit in the chosen gap,
+it moves to the other one rather than cover apps.
+
+<br clear="right">
+
 ## Metrics
 
 - **CPU**: total CPU usage
@@ -44,7 +57,8 @@ or build it yourself (see below). Right-click the text to:
 - tick which metrics are shown (at least one stays on)
 - set the update interval (0.5 / 1 / 2 / 5 s)
 - choose the **Layout** (see above; Stacked is the default)
-- choose the **Position**: **Left, after Widgets** (default) or **Right, before tray icons**
+- choose the **Position**: **Left, after Widgets** (default) or **Right, before tray icons** (on a side
+  taskbar: top or bottom)
 - open Task Manager
 
 There's no Exit: like the battery indicator, it's part of the taskbar.
