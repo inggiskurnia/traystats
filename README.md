@@ -1,19 +1,31 @@
 # TrayStats
 
-A tiny Windows 11 resource monitor written in Rust. It shows plain text on the taskbar, right after the Widgets
+A tiny Windows 11 resource monitor written in Rust. It shows your stats right on the taskbar, after the Widgets
 (weather) button, or, if you choose, just left of the `^`:
 
-```
-CPU  RAM  DSK
- 7%  61%   3%
-```
+![TrayStats on the taskbar, icons layout](docs/layout-icons.png)
 
-Each percentage is the large line (Segoe UI Variable Display, 16 px semibold). Its tag sits above it as a
-small, slightly dimmer caption (11 px).
-**Layout → One line** gives `CPU 7%  RAM 61%  DSK 3%` instead.
+It's a single 330 KB exe that uses about 7 MB of memory, and it stays visible when Start, search or quick
+settings open, just like the clock and battery.
 
-The text uses the taskbar's own font family (Segoe UI Variable, scaled for DPI; one-line layout uses the clock's 12 px) and its text colour: white on
-a dark taskbar, black on a light one. There are no icons or backgrounds.
+## Layouts
+
+Pick one from the right-click menu.
+
+| Layout | On the taskbar |
+|---|---|
+| **Icons** (like Wi-Fi and battery) | ![Icons layout](docs/layout-icons.png) |
+| **Stacked** (like the clock) | ![Stacked layout](docs/layout-stacked.png) |
+| **One line** | ![One line layout](docs/layout-oneline.png) |
+
+- **Icons:** a 16 px icon from Segoe Fluent Icons, the font Windows 11 draws its tray icons with, then the
+  value in the taskbar's 12 px text, spaced like the battery indicator.
+- **Stacked:** a large value (Segoe UI Variable Display, 16 px semibold) with a small, dimmer caption above it.
+- **One line:** `CPU 11%  RAM 69%` in the clock's 12 px text.
+
+The text follows the taskbar's colour: white on a dark taskbar, black on a light one. It has no background.
+
+## Metrics
 
 - **CPU**: total CPU usage
 - **RAM**: physical memory in use
@@ -25,15 +37,13 @@ a dark taskbar, black on a light one. There are no icons or backgrounds.
 
 ## Use
 
-Run `dist\traystats.exe`. Right-click the text to:
+Download `traystats.exe` from the [latest release](https://github.com/inggiskurnia/traystats/releases/latest) and run it,
+or build it yourself (see below). Right-click the text to:
 
 - see RAM and disk-space totals in GB
 - tick which metrics are shown (at least one stays on)
 - set the update interval (0.5 / 1 / 2 / 5 s)
-- choose the **Layout**: **Stacked (like the clock)** (default), **One line**, or **Icons (like Wi-Fi and battery)**.
-  Icons draws a processor, memory-stick, drive-bay or pie icon before each percentage, laid out like the tray's
-  battery indicator: a 16 px icon from Segoe Fluent Icons (the font Windows 11 draws its tray icons with;
-  Segoe MDL2 Assets on Windows 10), 3 px of space, then the percentage in the taskbar's 12 px text.
+- choose the **Layout** (see above; Stacked is the default)
 - choose the **Position**: **Left, after Widgets** (default) or **Right, before tray icons**
 - turn on **Start with Windows** (HKCU Run key)
 - open Task Manager, or exit
@@ -69,7 +79,7 @@ checked every 5 s and whenever settings change. Everything else uses `windows-sy
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-This copies the exe to `%LOCALAPPDATA%\Programs\TrayStats\`, adds a `TrayStats` entry under
+This copies `dist\traystats.exe` to `%LOCALAPPDATA%\Programs\TrayStats\`, adds a `TrayStats` entry under
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and starts it. Run it again after a rebuild to update.
 `install.ps1 -Uninstall` removes both. You can also turn startup off and on with **Start with Windows** in the
 right-click menu, or in Settings → Apps → Startup.
@@ -78,7 +88,10 @@ right-click menu, or in Settings → Apps → Startup.
 
 ```powershell
 cargo build --release
+New-Item -ItemType Directory -Force dist; Copy-Item target\release\traystats.exe dist\
 ```
+
+The second line puts the exe where `install.ps1` looks for it (`dist\` isn't in git).
 
 If the build fails with "never executed", the folder path is too long: set `CARGO_TARGET_DIR` to a short path
 such as `C:\t`.
