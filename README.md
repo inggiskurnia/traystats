@@ -69,7 +69,7 @@ checked every 5 s and whenever settings change. Everything else uses `windows-sy
 - If the taskbar is left-aligned, which moves Widgets to the right, the text sits just before the Widgets button.
 
 - It follows the tray or Widgets button when it moves, and comes back after Explorer restarts.
-- It hides while the taskbar is auto-hidden, or while a full-screen app, game or presentation is running.
+- It hides and comes back together with the taskbar (full-screen apps, games, auto-hide), with no delay.
 - It only appears on the primary monitor's taskbar, and only when the taskbar is horizontal.
 - It can cover taskbar buttons if they are left-aligned or reach that far.
 

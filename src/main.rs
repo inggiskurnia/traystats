@@ -328,32 +328,21 @@ fn rect_of(hwnd: HWND) -> RECT {
     r
 }
 
-/// Where the strip goes on the primary taskbar, or None when the taskbar is
-/// gone, auto-hidden, or a full-screen app is in front.
+/// Where the strip goes on the primary taskbar, or None when there is no
+/// (horizontal) taskbar.
+///
+/// Full screen, auto-hide and the like need no checks here: the strip is a
+/// child of the taskbar, so it disappears and comes back together with it,
+/// in the same frame. (Hiding it ourselves made it lag behind the taskbar
+/// until the next tick.)
 unsafe fn find_spot() -> Option<Spot> {
     let taskbar = FindWindowW(w!("Shell_TrayWnd"), null());
-    if taskbar.is_null() || IsWindowVisible(taskbar) == 0 {
+    if taskbar.is_null() {
         return None;
     }
     let tb = rect_of(taskbar);
     if tb.right - tb.left < tb.bottom - tb.top {
         return None; // vertical taskbar: not supported
-    }
-
-    // Auto-hide slides the taskbar off the screen.
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as u32;
-    GetMonitorInfoW(MonitorFromWindow(taskbar, MONITOR_DEFAULTTOPRIMARY), &mut mi);
-    let on_screen = tb.bottom.min(mi.rcMonitor.bottom) - tb.top.max(mi.rcMonitor.top);
-    if on_screen < (tb.bottom - tb.top) / 2 {
-        return None;
-    }
-
-    let mut state: QUERY_USER_NOTIFICATION_STATE = 0;
-    if SHQueryUserNotificationState(&mut state) == 0
-        && matches!(state, QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
-    {
-        return None;
     }
 
     let dpi = match GetDpiForWindow(taskbar) {
