@@ -1,0 +1,42 @@
+[package]
+name = "traystats"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny Windows tray resource monitor (CPU, RAM, disk)"
+
+[build-dependencies]
+# Embeds the app manifest (Windows 8+ is needed for a layered child window).
+embed-manifest = "1.4"
+
+# Only for UI Automation (finding the Widgets button, which has no window).
+[dependencies.windows]
+version = "0.58"
+features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility"]
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Gdi",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
