@@ -20,7 +20,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationIdPropertyId,
 };
 use windows_sys::w;
-use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect, PostMessageW};
 
 /// Latest Widgets button edges (left, right) in screen pixels, or None when
 /// widgets are off or not found yet. Written by the worker, read by the app.
@@ -62,6 +64,8 @@ fn edges_of(button: &IUIAutomationElement) -> Option<(i32, i32)> {
 /// text appearing after sign-in) or shrinks. It searches for the button
 /// again every 5 s (every 2 s while not found in the first 90 s), when the
 /// old one stops answering, or right away when woken through the channel.
+/// While an auto-hiding taskbar is hidden it does nothing and keeps the last
+/// edges, and searches right away once the taskbar is fully back on screen.
 /// It posts `refresh_msg` to `host` whenever the edges change, and ends when
 /// the sender is dropped.
 pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
@@ -71,26 +75,22 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
         let mut button: Option<IUIAutomationElement> = None;
         let mut searched: Option<Instant> = None;
         let mut last = None;
+        let mut was_hidden = false;
         loop {
-            let search_every = if button.is_none() && started.elapsed() < Duration::from_secs(90) { 2 } else { 5 };
-            if searched.map_or(true, |t| t.elapsed() >= Duration::from_secs(search_every)) {
-                let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
-                button = if taskbar.is_null() { None } else { widgets.find(taskbar) };
-                searched = Some(Instant::now());
-            }
-            let edges = button.as_ref().and_then(edges_of);
-            // The button stopped answering or is briefly empty while being
-            // rebuilt (Explorer restarted?): keep the old edges and search
-            // again on the next round. A real removal shows up then.
-            let lost = edges.is_none() && button.is_some();
-            if lost {
-                button = None;
-                searched = None;
-            }
-            if edges != last && !lost {
-                last = edges;
-                *EDGES.lock().unwrap_or_else(|e| e.into_inner()) = edges;
-                unsafe { PostMessageW(host as _, refresh_msg, 0, 0) };
+            let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
+            // An auto-hiding taskbar that's hidden or sliding reports no
+            // Widgets button: keep the last position (don't jump to "Widgets
+            // off") and look again the moment it's fully back on screen.
+            if !taskbar.is_null() && !fully_on_screen(taskbar) {
+                was_hidden = true;
+            } else {
+                if was_hidden {
+                    was_hidden = false;
+                    if button.as_ref().and_then(edges_of).is_none() {
+                        searched = None;
+                    }
+                }
+                tick(&widgets, taskbar, started, &mut button, &mut searched, &mut last, host, refresh_msg);
             }
             match wake.recv_timeout(Duration::from_millis(250)) {
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -99,6 +99,57 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
             }
         }
     });
+}
+
+/// Whether the window lies entirely on its monitor (an auto-hidden taskbar
+/// sits mostly off the screen edge).
+fn fully_on_screen(hwnd: *mut c_void) -> bool {
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return true;
+        }
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return true;
+        }
+        let m = mi.rcMonitor;
+        r.left >= m.left && r.top >= m.top && r.right <= m.right && r.bottom <= m.bottom
+    }
+}
+
+/// One round of the worker while the taskbar is on screen.
+#[allow(clippy::too_many_arguments)]
+fn tick(
+    widgets: &Widgets,
+    taskbar: *mut c_void,
+    started: Instant,
+    button: &mut Option<IUIAutomationElement>,
+    searched: &mut Option<Instant>,
+    last: &mut Option<(i32, i32)>,
+    host: isize,
+    refresh_msg: u32,
+) {
+    let search_every = if button.is_none() && started.elapsed() < Duration::from_secs(90) { 2 } else { 5 };
+    if searched.map_or(true, |t| t.elapsed() >= Duration::from_secs(search_every)) {
+        *button = if taskbar.is_null() { None } else { widgets.find(taskbar) };
+        *searched = Some(Instant::now());
+    }
+    let edges = button.as_ref().and_then(edges_of);
+    // The button stopped answering or is briefly empty while being
+    // rebuilt (Explorer restarted?): keep the old edges and search
+    // again on the next round. A real removal shows up then.
+    let lost = edges.is_none() && button.is_some();
+    if lost {
+        *button = None;
+        *searched = None;
+    }
+    if edges != *last && !lost {
+        *last = edges;
+        *EDGES.lock().unwrap_or_else(|e| e.into_inner()) = edges;
+        unsafe { PostMessageW(host as _, refresh_msg, 0, 0) };
+    }
 }
 
 /// The latest known edges.
