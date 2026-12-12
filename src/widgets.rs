@@ -1,5 +1,5 @@
-//! Finds the taskbar's Widgets (weather) button, and on a taskbar at the side
-//! of the screen also where the Start and app buttons are. They are drawn by
+//! Finds the taskbar's Widgets (weather) button and where the Start and app
+//! buttons are. They are drawn by
 //! XAML inside the taskbar and have no windows of their own, so we ask UI
 //! Automation.
 //!
@@ -33,8 +33,8 @@ pub static EDGES: Mutex<Option<Edges>> = Mutex::new(None);
 /// left, top, right, bottom.
 pub type Edges = (i32, i32, i32, i32);
 
-/// On a vertical taskbar: the rectangle around the Start button and all app
-/// buttons, so the strip can stay clear of them. None on a horizontal one.
+/// The rectangle around the Start button and all app buttons, so the strip
+/// can stay clear of them. None when not found.
 pub static APPS: Mutex<Option<Edges>> = Mutex::new(None);
 
 struct Widgets {
@@ -129,11 +129,10 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
                     }
                 }
                 tick(&widgets, taskbar, started, &mut button, &mut searched, &mut last, host, refresh_msg);
-                // Where the apps are, once a second, only on a vertical
-                // taskbar (there's room for the strip beside them otherwise).
-                let vertical = !taskbar.is_null() && is_vertical(taskbar);
-                if apps_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) || !vertical {
-                    let apps = if vertical { widgets.apps(taskbar) } else { None };
+                // Where the apps are, once a second (they grow and shrink as
+                // apps open and close).
+                if apps_checked.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+                    let apps = if taskbar.is_null() { None } else { widgets.apps(taskbar) };
                     apps_checked = Some(Instant::now());
                     if apps != last_apps {
                         last_apps = apps;
@@ -149,12 +148,6 @@ pub fn spawn_worker(host: isize, refresh_msg: u32, wake: Receiver<()>) {
             }
         }
     });
-}
-
-fn is_vertical(hwnd: *mut c_void) -> bool {
-    let mut r: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetWindowRect(hwnd, &mut r) };
-    r.right - r.left < r.bottom - r.top
 }
 
 /// Whether the window lies entirely on its monitor (an auto-hidden taskbar
@@ -213,7 +206,7 @@ pub fn edges() -> Option<Edges> {
     *EDGES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The latest known Start-and-apps rectangle (vertical taskbar only).
+/// The latest known Start-and-apps rectangle.
 pub fn apps() -> Option<Edges> {
     *APPS.lock().unwrap_or_else(|e| e.into_inner())
 }

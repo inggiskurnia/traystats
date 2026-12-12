@@ -413,6 +413,87 @@ unsafe fn find_spot() -> Option<Spot> {
     Some(Spot { taskbar, left: tb.left, right: tb.right, top: tb.top, bottom: tb.bottom, vertical, tray_start, dpi })
 }
 
+/// Where a strip `len` long goes along the taskbar: at `first` (the spot the
+/// user chose) if it stays within `bounds` and at least `gap` clear of every
+/// obstacle (the app buttons, the Widgets button), else at `second` on the
+/// same terms, else nowhere. Windows doesn't know about the strip, so it lets
+/// app buttons run under it; rather than cover them, the strip moves or hides.
+fn place(first: i32, second: i32, len: i32, gap: i32, bounds: (i32, i32), obstacles: &[(i32, i32)]) -> Option<i32> {
+    let fits = |pos: i32| {
+        pos >= bounds.0
+            && pos + len <= bounds.1
+            && obstacles.iter().all(|&(a, b)| pos + len + gap <= a || pos >= b + gap)
+    };
+    [first, second].into_iter().find(|&pos| fits(pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    // A bottom taskbar 1920 wide: Widgets 6..158, tray from 1676, a strip
+    // 220 long. Left spot = 158 + 8 = 166, right spot = 1676 - 220 - 2 = 1454.
+    const WIDGETS: (i32, i32) = (6, 158);
+    const BOUNDS: (i32, i32) = (0, 1676);
+
+    #[test]
+    fn chosen_spot_when_apps_are_clear() {
+        let apps = (700, 1220);
+        assert_eq!(place(166, 1454, 220, 8, BOUNDS, &[apps, WIDGETS]), Some(166));
+        assert_eq!(place(1454, 166, 220, 8, BOUNDS, &[apps, WIDGETS]), Some(1454));
+    }
+
+    #[test]
+    fn other_spot_when_apps_reach_the_chosen_one() {
+        // Apps reach left to 380: the left spot (166..386) would cover them.
+        let apps = (380, 1100);
+        assert_eq!(place(166, 1454, 220, 8, BOUNDS, &[apps, WIDGETS]), Some(1454));
+        // And the other way round.
+        let apps = (800, 1450);
+        assert_eq!(place(1454, 166, 220, 8, BOUNDS, &[apps, WIDGETS]), Some(166));
+    }
+
+    #[test]
+    fn hidden_when_neither_spot_is_clear() {
+        let apps = (380, 1450);
+        assert_eq!(place(166, 1454, 220, 8, BOUNDS, &[apps, WIDGETS]), None);
+    }
+
+    #[test]
+    fn gap_must_stay_clear() {
+        // The strip ends at 386; apps from 393 leave 7 px, less than the 8 px gap.
+        assert_eq!(place(166, 166, 220, 8, BOUNDS, &[(393, 900)]), None);
+        assert_eq!(place(166, 166, 220, 8, BOUNDS, &[(394, 900)]), Some(166));
+    }
+
+    #[test]
+    fn not_over_the_widgets_button() {
+        // Left-aligned taskbar: Widgets moved next to the tray, 1500..1646;
+        // the spot before the tray would cover it, the one before Widgets not.
+        let widgets = (1500, 1646);
+        assert_eq!(place(1454, 1272, 220, 8, BOUNDS, &[(0, 600), widgets]), Some(1272));
+    }
+
+    #[test]
+    fn side_taskbar_column() {
+        // Left taskbar 1080 tall: Widgets 10..54, apps 408..673, tray from 836,
+        // column 197 tall. Top spot 62; bottom spot 836 - 197 - 4 = 635.
+        let (widgets, bounds) = ((10, 54), (0, 836));
+        // Bottom chosen but only 163 px free: goes to the top.
+        assert_eq!(place(635, 62, 197, 8, bounds, &[(408, 673), widgets]), Some(62));
+        // A 137 px column fits at the bottom (836 - 137 - 4 = 695).
+        assert_eq!(place(695, 62, 137, 8, bounds, &[(408, 673), widgets]), Some(695));
+        // Many apps (100..800): nowhere.
+        assert_eq!(place(635, 62, 197, 8, bounds, &[(100, 800), widgets]), None);
+    }
+
+    #[test]
+    fn no_apps_known() {
+        assert_eq!(place(166, 1454, 220, 8, BOUNDS, &[WIDGETS]), Some(166));
+        assert_eq!(place(166, 1454, 220, 8, BOUNDS, &[]), Some(166));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
@@ -458,6 +539,8 @@ struct App {
     hook: HWINEVENTHOOK,
     /// Wakes the Widgets worker for an immediate lookup.
     widgets_wake: std::sync::mpsc::Sender<()>,
+    /// Hidden because neither spot has room without covering apps.
+    parked: bool,
 }
 
 thread_local! {
@@ -556,7 +639,7 @@ impl App {
         }
         // Looked up by the background worker (see widgets.rs).
         let widget_edges = widgets::edges();
-        let apps = if spot.vertical { widgets::apps() } else { None };
+        let apps = widgets::apps();
         let items = self.items();
         let key = format!(
             "{items:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -574,52 +657,57 @@ impl App {
             self.cfg.layout as u8
         );
         unsafe {
-            if key != self.drawn || !self.shown {
+            if key != self.drawn || (!self.shown && !self.parked) {
                 let gap = px(8, spot.dpi);
-                let (x, y, w, h, pixels) = if spot.vertical {
-                    // Taskbar on the left or right: a column, below Widgets
-                    // (at the top) or above the tray icons (at the bottom).
+                let (w, h, pixels) = if spot.vertical {
                     let w = spot.right - spot.left;
                     let (h, pixels) = render_column(&items, w, spot.dpi, self.light);
-                    let mid = (spot.top + spot.bottom) / 2;
-                    // The two free stretches: from Widgets (or the top) down
-                    // to the Start button, and from the last app down to the
-                    // tray. The apps are centred, so both change as apps open.
-                    let upper_start = match widget_edges {
-                        Some((_, _, _, bottom)) if bottom < mid => bottom + gap,
-                        _ => spot.top + px(12, spot.dpi),
-                    };
-                    let (apps_top, apps_bottom) = apps.map_or((mid, mid), |(_, t, _, b)| (t, b));
-                    let upper = (upper_start, upper_start + h <= apps_top - gap);
-                    let lower_y = spot.tray_start - h - px(4, spot.dpi);
-                    let lower = (lower_y, lower_y >= apps_bottom + gap);
-                    // The chosen stretch if the column fits there, else the
-                    // other one if it fits there, else the chosen one anyway.
-                    let (first, second) =
-                        if self.cfg.position == Position::Right { (lower, upper) } else { (upper, lower) };
-                    let y = if first.1 || !second.1 { first.0 } else { second.0 };
-                    (spot.left, y, w, h, pixels)
+                    (w, h, pixels)
                 } else {
                     let h = spot.bottom - spot.top;
                     let (w, pixels) = render(&items, h, spot.dpi, self.light, self.cfg.layout);
-                    let mid = (spot.left + spot.right) / 2;
-                    let x = match (self.cfg.position, widget_edges) {
-                        (Position::Right, _) => spot.tray_start - w - px(2, spot.dpi),
-                        // Widgets on the left (centred taskbar): just after it.
-                        (Position::Left, Some((_, _, right, _))) if right < mid => right + gap,
-                        // Widgets moved right (left-aligned taskbar): just before it.
-                        (Position::Left, Some((left, _, _, _))) => left - w - gap,
-                        // Widgets turned off: the left end of the taskbar.
-                        (Position::Left, None) => spot.left + px(12, spot.dpi),
-                    };
-                    (x, spot.top, w, h, pixels)
+                    (w, h, pixels)
                 };
-                // Child windows are placed in the taskbar's own coordinates.
-                let mut pt = POINT { x, y };
-                ScreenToClient(spot.taskbar, &mut pt);
-                SetWindowPos(self.strip, HWND_TOP, pt.x, pt.y, w, h, SWP_NOACTIVATE);
-                present(self.strip, w, h, &pixels);
+                // Everything below runs along the taskbar: x on a horizontal
+                // one, y on a vertical one.
+                let along = |(l, t, r, b): widgets::Edges| if spot.vertical { (t, b) } else { (l, r) };
+                let (start, end) = if spot.vertical { (spot.top, spot.bottom) } else { (spot.left, spot.right) };
+                let len = if spot.vertical { h } else { w };
+                let mid = (start + end) / 2;
+                let widgets_span = widget_edges.map(along);
+                // The two spots: after Widgets (or near the start when it's
+                // off), and just before the tray.
+                let near_widgets = match widgets_span {
+                    // Widgets near the start (centred taskbar): just after it.
+                    Some((_, wend)) if wend < mid => wend + gap,
+                    // Widgets near the tray (left-aligned taskbar): just before it.
+                    Some((wstart, _)) => wstart - len - gap,
+                    // Widgets turned off: near the start of the taskbar.
+                    None => start + px(12, spot.dpi),
+                };
+                let near_tray = spot.tray_start - len - px(if spot.vertical { 4 } else { 2 }, spot.dpi);
+                let (first, second) =
+                    if self.cfg.position == Position::Right { (near_tray, near_widgets) } else { (near_widgets, near_tray) };
+                let obstacles: Vec<(i32, i32)> = apps.map(along).into_iter().chain(widgets_span).collect();
+                self.parked = false;
+                match place(first, second, len, gap, (start, spot.tray_start), &obstacles) {
+                    Some(pos) => {
+                        let (x, y) = if spot.vertical { (spot.left, pos) } else { (pos, spot.top) };
+                        // Child windows are placed in the taskbar's own coordinates.
+                        let mut pt = POINT { x, y };
+                        ScreenToClient(spot.taskbar, &mut pt);
+                        SetWindowPos(self.strip, HWND_TOP, pt.x, pt.y, w, h, SWP_NOACTIVATE);
+                        present(self.strip, w, h, &pixels);
+                    }
+                    // No room anywhere without covering apps: hide until
+                    // something changes (apps close, a metric is turned off).
+                    None => self.parked = true,
+                }
                 self.drawn = key;
+            }
+            if self.parked {
+                self.hide();
+                return;
             }
             // Stay above the taskbar's own content (its XAML layer is a
             // sibling child window).
@@ -1018,6 +1106,7 @@ fn main() {
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             hook,
             widgets_wake,
+            parked: false,
         };
         APP.with(|a| *a.borrow_mut() = Some(app));
         with_app(|a| a.tick());

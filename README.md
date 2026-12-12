@@ -33,10 +33,14 @@ On a taskbar at the side of the screen the metrics go in a column, each icon wit
 the battery there. A speed goes on two lines (`1.2` over `MB/s`) to fit the 48 px width. The layout setting
 doesn't apply here, and **Position** becomes **Top, below Widgets** or **Bottom, above tray icons**.
 
-The app buttons sit in the middle and grow both ways as apps open. If the column doesn't fit in the chosen gap,
-it moves to the other one rather than cover apps.
-
 <br clear="right">
+
+### Many apps open
+
+Windows doesn't know TrayStats is on the taskbar: it's a small window on top, not part of it, and Windows 11
+gives programs no way to reserve taskbar space. So Windows doesn't keep app buttons clear of it. TrayStats
+watches them instead. If the apps reach the spot you chose, it moves to the other spot (after Widgets, or before
+the tray). If neither has room, it hides until apps close. It never covers app buttons.
 
 ## Metrics
 
