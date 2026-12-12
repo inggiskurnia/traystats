@@ -5,7 +5,7 @@ A tiny Windows 11 resource monitor written in Rust. It shows your stats right on
 
 ![TrayStats on the taskbar, icons layout](docs/layout-icons.png)
 
-It's a single 330 KB exe that uses about 7 MB of memory, and it stays visible when Start, search or quick
+It's a single 400 KB exe that uses about 7 MB of memory, and it stays visible when Start, search or quick
 settings open, just like the clock and battery.
 
 ## Layouts
